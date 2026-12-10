@@ -187,12 +187,15 @@ legend.group { font-weight: 600; margin-bottom: 10px; padding: 0; }
 .field { display: grid; gap: 4px; align-content: start; }
 .field label { font-size: 13px; font-weight: 500; }
 .field .help { font-size: 12px; color: var(--text-secondary); }
-.field input[type=text], .field input[type=number], .field select {
+.field input[type=text], .field input[type=password], .field input[type=number], .field select {
   font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--axis);
   background: var(--surface-1); color: var(--text-primary); width: 100%;
 }
 .field input:focus, .field select:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
 .field.wide { grid-column: 1 / -1; }
+.secret-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.field .secret-row input { flex: 1 1 auto; min-width: 0; width: auto; }
+.btn-small { padding: 6px 10px; font-size: 13px; white-space: nowrap; }
 .field-check { display: flex; align-items: center; gap: 8px; }
 .form-actions { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 16px; }
 .form-msg { color: var(--text-secondary); font-size: 13px; }

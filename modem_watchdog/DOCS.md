@@ -76,7 +76,46 @@ they reappear within a few seconds.
 
 Notifications go to HA's notification panel and the logbook. To also get a
 phone push, set **Notify service**, e.g. `mobile_app_my_phone`. A push sent
-while the internet is down arrives once it's back.
+while the internet is down arrives once it's back. For Discord, see below.
+
+## Discord notifications
+
+1. In Discord, open the channel's settings: **Edit Channel → Integrations →
+   Webhooks → New Webhook**, then **Copy Webhook URL**.
+2. In the panel's Settings, paste it into **Discord → Webhook URL** and press
+   **Send test message**.
+3. Optional: put your Discord user ID in **Ping** to get pinged. To find it,
+   turn on Settings → Advanced → Developer Mode in Discord, then right-click
+   your name → Copy User ID. Use `role:ID` to ping a role instead.
+4. Save settings.
+
+| Message | Default | When |
+|---|---|---|
+| ✅ Internet is back | On | The internet is confirmed working again after an outage |
+| 🔄 Restarting modem | Off | A power cycle starts |
+| ⚠️ Problems | On | Switch unreachable, modem found off, a restart that didn't help |
+
+The **Internet is back** message gives:
+
+- how long the internet was down, and the start and end times, shown in your
+  own timezone
+- how it recovered (a restart, or on its own)
+- every modem restart during the outage
+- how long detection took
+- the current throughput
+
+Downtime is counted from the first failed check until throughput is
+confirmed back. The real start can be up to one quick-check interval (5 s)
+earlier.
+
+While the internet is down, Discord can't be reached either. Messages wait
+in a queue that's saved to disk, so it survives add-on restarts, and are sent
+in order as soon as the internet is back. A message that arrives more than
+2 minutes late says so in its footer. The status line in the panel shows how
+many messages are waiting.
+
+Treat the webhook URL like a password: anyone who has it can post in that
+channel. It's stored only in the add-on's own data folder.
 
 ## Data usage
 

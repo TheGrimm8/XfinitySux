@@ -9,6 +9,8 @@ import sqlite3
 import threading
 import time
 
+from discord import valid_webhook
+
 log = logging.getLogger("store")
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -81,6 +83,23 @@ SETTINGS_SCHEMA = [
      "Notify service", "e.g. mobile_app_my_phone (without notify.)"),
     ("history_days", 30, "int", 1, 365, "Notifications",
      "Keep history (days)", None),
+    # Discord
+    ("discord_webhook_url", "", "secret", None, None, "Discord",
+     "Webhook URL",
+     "Discord channel → Edit Channel → Integrations → Webhooks → New Webhook → Copy Webhook URL. "
+     "Leave blank to turn Discord off."),
+    ("discord_mention", "", "str", None, None, "Discord",
+     "Ping (optional)",
+     "Your Discord user ID to get pinged on recovery (Settings → Advanced → Developer Mode, "
+     "then right-click your name → Copy User ID). Use role:ID for a role."),
+    ("discord_on_recovery", True, "bool", None, None, "Discord",
+     "Internet back", "When the internet is confirmed back after an outage, with how long it was down."),
+    ("discord_on_restart", False, "bool", None, None, "Discord",
+     "Restart started",
+     "When a restart begins. The internet is down then, so this usually arrives together with the recovery message."),
+    ("discord_on_problems", True, "bool", None, None, "Discord",
+     "Problems",
+     "Modem switch unreachable, modem found switched off, or a restart that didn't help."),
 ]
 
 DEFAULTS = {k: d for k, d, *_ in SETTINGS_SCHEMA}
@@ -111,6 +130,9 @@ def _coerce(key: str, value):
             raise ValueError(f"{key} must be ≤ {hi}")
         return int(round(v)) if t == "int" else v
     v = str(value).strip()
+    if key == "discord_webhook_url" and v and not valid_webhook(v):
+        raise ValueError("That doesn't look like a Discord webhook URL "
+                         "(https://discord.com/api/webhooks/…)")
     if key == "switch_entity" and v and not v.startswith("switch."):
         raise ValueError("Pick a switch.* entity")
     if key.endswith("_url") and v and not v.startswith(("http://", "https://")):
@@ -168,6 +190,8 @@ STATE_DEFAULTS = {
     "total_restarts": 0,
     "last_restart_ts": 0.0,
     "cycle_in_progress": False,
+    # Open outage: {start, confirmed, restarts: [ts…], manual, reason} or None
+    "outage": None,
 }
 
 

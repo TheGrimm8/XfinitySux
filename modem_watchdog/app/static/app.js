@@ -143,6 +143,11 @@ function defaultDetail(st) {
 function renderCountdown() {
   if (!status) return;
   const parts = [];
+  if (status.outage) {
+    parts.push(`Internet down for ${fmtDur(serverNow() - status.outage.start)}`);
+  }
+  const dq = status.discord_enabled ? status.discord_pending : 0;
+  if (dq) parts.push(`${dq} Discord message${dq > 1 ? "s" : ""} waiting to send`);
   if (status.phase_until) {
     const left = status.phase_until - serverNow();
     if (left > 0) parts.push(`${fmtDur(left)} remaining`);
@@ -424,6 +429,29 @@ function buildField(f, value, switches, switchErr) {
         input.append(el("option", { value: s.entity_id, text: `${s.name} (${s.entity_id}) — ${s.state}` }));
       }
       input.value = value || "";
+    } else if (f.type === "secret") {
+      const secret = el("input", { type: "password", id, name: f.key, spellcheck: "false", autocomplete: "off" });
+      secret.value = value ?? "";
+      const show = el("button", { type: "button", class: "btn btn-small", text: "Show" });
+      show.addEventListener("click", () => {
+        const hidden = secret.type === "password";
+        secret.type = hidden ? "text" : "password";
+        show.textContent = hidden ? "Hide" : "Show";
+      });
+      const test = el("button", { type: "button", class: "btn btn-small", text: "Send test message" });
+      const res = el("span", { class: "form-msg" });
+      test.addEventListener("click", async () => {
+        test.disabled = true; res.className = "form-msg"; res.textContent = "Sending…";
+        const mention = document.getElementById("f-discord_mention");
+        try {
+          await api("api/discord/test", { method: "POST", body: { url: secret.value, mention: mention ? mention.value : "" } });
+          res.textContent = "Sent! Check your Discord channel.";
+        } catch (e) {
+          res.className = "form-msg error"; res.textContent = e.message;
+        } finally { test.disabled = false; }
+      });
+      wrap.append(el("div", { class: "secret-row" }, secret, show));
+      wrap.append(el("div", { class: "secret-row" }, test, res));
     } else if (f.type === "int" || f.type === "float") {
       input = el("input", { type: "number", id, name: f.key, min: f.min, max: f.max, step: f.type === "int" ? 1 : "any" });
       input.value = value;
@@ -431,7 +459,7 @@ function buildField(f, value, switches, switchErr) {
       input = el("input", { type: "text", id, name: f.key, spellcheck: "false" });
       input.value = value ?? "";
     }
-    wrap.append(input);
+    if (input) wrap.append(input);
   }
   const help = f.type === "entity" && switchErr ? `Couldn't list switches: ${switchErr}` : f.help;
   if (help) wrap.append(el("div", { class: "help", text: help }));

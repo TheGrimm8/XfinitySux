@@ -26,9 +26,10 @@ import queue
 import threading
 import time
 
+import discord
 import ha
 from probe import ProbeResult, gateway_reachable, probe
-from store import History, Settings, State
+from store import DATA_DIR, History, Settings, State
 
 log = logging.getLogger("watchdog")
 
@@ -72,6 +73,9 @@ class Watchdog:
         self._canary_idx = 0
         self._episode_logged = False
         self._confirm_quiet_until = 0.0
+        # When the current problem was first seen (first failed check). Turns
+        # into the start of an outage if the problem is confirmed.
+        self._suspect_since: float | None = None
 
         self._next_full = 0.0
         self._next_canary = 0.0
@@ -87,6 +91,10 @@ class Watchdog:
         # restarting HA can never delay detection.
         self._bg: queue.Queue = queue.Queue(maxsize=100)
         threading.Thread(target=self._bg_worker, daemon=True, name="ha-bg").start()
+
+        self.discord = discord.DiscordNotifier(
+            DATA_DIR, self.settings.get,
+            on_error=lambda msg: self.history.add_event("error", msg))
 
     # ------------------------------------------------------------------ API
     def stop(self):
@@ -154,6 +162,10 @@ class Watchdog:
             "restarts_24h": self.history.count_events("restart", now - 86400),
             "restarts_7d": self.history.count_events("restart", now - 7 * 86400),
             "data_gb_month": self.data_estimate_gb(s),
+            "outage": self.state.get()["outage"],
+            "discord_enabled": bool(s["discord_webhook_url"]),
+            "discord_pending": self.discord.pending(),
+            "discord_last_error": self.discord.last_error,
             "worst_case_detect_s": self.worst_case_detect_s(s),
         }
 
@@ -240,15 +252,20 @@ class Watchdog:
             if self.canary_streak:
                 log.info("Quick check passing again")
             self.canary_streak = 0
-            if self.phase == "suspect" and self.full_bad == 0:
-                self._set_phase("healthy")
-            elif self.phase in ("backoff", "degraded", "lan_issue"):
-                # Looks better: confirm with a real test right away.
+            if self.full_bad == 0 and not self.state.get()["outage"]:
+                self._suspect_since = None
+            if self.state.get()["outage"] or self.phase in ("backoff", "degraded", "lan_issue"):
+                # Looks better: confirm with a real test right away. That test
+                # is what closes the outage and sends "internet is back".
                 self._check_req = True
+            elif self.phase == "suspect" and self.full_bad == 0:
+                self._set_phase("healthy")
             return s["canary_interval_s"]
 
         self.canary_log.append({"ts": ts, "result": "fail", "ms": None})
         self.canary_streak += 1
+        if self._suspect_since is None:
+            self._suspect_since = ts - r.elapsed
         self.history.add_check(
             "canary", primary=r.mbps, verdict="fail",
             detail=f"{r.bytes} B in {r.elapsed:.1f}s from {_host(url)}"
@@ -288,11 +305,13 @@ class Watchdog:
 
         if r.ok(s["threshold_mbps"]):
             self.history.add_check("full", r.mbps, None, gw, "ok")
-            self._healthy(f"{r.mbps:g} Mbit/s")
+            self._healthy(f"{_fmt(r.mbps)} Mbit/s", mbps=r.mbps)
             self._publish()
             return interval
 
         self.full_bad += 1
+        if self._suspect_since is None:
+            self._suspect_since = time.time() - r.elapsed
         self.history.add_check("full", r.mbps, None, gw, "slow",
                                f"{self.full_bad}/{s['full_bad_required']}")
         self._publish()
@@ -301,7 +320,7 @@ class Watchdog:
             return min(interval, 120)
         if self.full_bad < s["full_bad_required"]:
             self._set_phase("suspect",
-                            f"Full test slow ({self.full_bad}/{s['full_bad_required']}): {r.mbps:g} Mbit/s")
+                            f"Full test slow ({self.full_bad}/{s['full_bad_required']}): {_fmt(r.mbps)} Mbit/s")
             return min(interval, 60)  # re-test soon instead of waiting the full interval
         self._confirm(s, trigger=f"{self.full_bad} slow full tests", primary=r)
         return min(interval, 120) if self.phase in ("backoff", "degraded") else interval
@@ -329,9 +348,9 @@ class Watchdog:
         if primary.ok(thr):
             self.history.add_check("confirm", primary.mbps, secondary.mbps, gw, "false_alarm", trigger)
             self.history.add_event(
-                "info", f"{trigger}, but full test was fine ({primary.mbps:g} Mbit/s). Ignoring.")
+                "info", f"{trigger}, but full test was fine ({_fmt(primary.mbps)} Mbit/s). Ignoring.")
             self._confirm_quiet_until = time.time() + 120
-            self._healthy("false alarm")
+            self._healthy("false alarm", mbps=primary.mbps)
             return
         self.last_confirm = {"ts": time.time(), "primary": primary.as_dict(),
                              "secondary": secondary.as_dict(), "trigger": trigger}
@@ -341,9 +360,9 @@ class Watchdog:
             self.history.add_event(
                 "info",
                 f"{trigger}; primary slow but {_host(s['secondary_url'])} fine "
-                f"({secondary.mbps:g} Mbit/s). Provider issue, not restarting.")
+                f"({_fmt(secondary.mbps)} Mbit/s). Provider issue, not restarting.")
             self._confirm_quiet_until = time.time() + 120
-            self._healthy("primary test provider issue")
+            self._healthy("primary test provider issue", mbps=secondary.mbps)
             return
         if primary.inconclusive and secondary.inconclusive:
             self.history.add_check("confirm", None, None, gw, "inconclusive", trigger)
@@ -356,16 +375,17 @@ class Watchdog:
             f"{trigger}; confirmed: {_fmt(primary.mbps)} / {_fmt(secondary.mbps)} Mbit/s",
         )
 
-    def _healthy(self, detail: str = ""):
+    def _healthy(self, detail: str = "", mbps: float | None = None):
         self.full_bad = 0
         self.canary_streak = 0
         self._episode_logged = False
+        self._suspect_since = None
         s = self.settings.get()
         st = self.state.get()
-        if self.phase in ("degraded", "backoff", "lan_issue"):
-            # Came back on its own (a successful restart announces itself).
-            self.history.add_event("recovered", f"Connection healthy again ({detail}).")
-            self._notify("Internet recovered", f"Connection healthy again ({detail}).")
+        if st["outage"]:
+            self._finish_outage(mbps, via_restart=False)
+        elif self.phase == "lan_issue":
+            self.history.add_event("info", f"Router reachable again ({detail}).")
         # Only forgive past restarts once the line has *stayed* healthy for a
         # while. Otherwise a link that flaps (fine for a minute after each
         # restart, then broken again) would be restarted every few minutes.
@@ -377,6 +397,7 @@ class Watchdog:
         self._set_phase("healthy", detail)
 
     def _degraded(self, s: dict, reason: str):
+        self._start_outage(reason)
         st = self.state.get()
         if not st["auto_restart"] or not s["switch_entity"]:
             why = "automatic restarts are off" if s["switch_entity"] else "no modem switch configured"
@@ -423,10 +444,14 @@ class Watchdog:
             msg = f"Wanted to restart the modem ({reason}) but {entity} is unavailable."
             self.history.add_event("error", msg)
             self._notify("Cannot restart modem", msg)
+            self._discord("problem", "⚠️ Can't restart the modem", msg, discord.RED, ping=True)
             self._set_phase("degraded", msg)
             return
 
         self.cycling = True
+        self._start_outage(reason, manual=manual)
+        o = self.state.get()["outage"]
+        self.state.update(outage={**o, "restarts": o["restarts"] + [time.time()]})
         st = self.state.update(
             cycle_in_progress=True,
             last_restart_ts=time.time(),
@@ -436,6 +461,7 @@ class Watchdog:
         attempt = "" if manual else f" (attempt {st['consecutive_restarts']} since last healthy)"
         self.history.add_event("restart", f"{'Manual restart' if manual else 'Restarting modem'}: {reason}{attempt}")
         self._notify("Restarting modem", f"{reason}{attempt}")
+        self._discord("restart", "🔄 Restarting modem", f"{reason}{attempt}", discord.BLUE)
         recovered = False
         powered_on = False
         try:
@@ -485,15 +511,15 @@ class Watchdog:
         if self._stop.is_set() or not powered_on:
             return
         if recovered:
-            msg = f"Modem restarted; throughput back to {_fmt(self.last_full['mbps'])} Mbit/s."
-            self.history.add_event("restart_ok", msg)
-            self._notify("Modem back online", msg)
+            self._suspect_since = None
+            self._finish_outage(self.last_full["mbps"], via_restart=True)
             self._set_phase("healthy", "Recovered after restart")
         else:
             msg = ("Modem restarted but throughput is still low. Will retry with backoff; "
                    "this may be an ISP outage.")
             self.history.add_event("restart_failed", msg)
             self._notify("Still degraded after restart", msg)
+            self._discord("problem", "⚠️ Restart didn't fix it", msg, discord.YELLOW)
             self._set_phase("degraded", msg)
 
     def _switch(self, entity: str, on: bool, retries: int, wait: float = 5) -> bool:
@@ -510,6 +536,8 @@ class Watchdog:
         self.history.add_event("error", f"Could not {svc.replace('_', ' ')} {entity}")
         if on:
             self._notify("Modem may be OFF", f"Failed to turn {entity} back on. Check it now.")
+            self._discord("problem", "🚨 Modem may be OFF",
+                          f"Failed to turn `{entity}` back on. Check it now.", discord.RED, ping=True)
         return False
 
     def _sleep(self, seconds: float):
@@ -545,8 +573,77 @@ class Watchdog:
             self.history.add_event(
                 "failsafe", f"{entity} was off for {int(now - self._switch_off_since)}s; turning it back on")
             self._notify("Modem was off", f"{entity} was off outside a restart; turned it back on.")
+            self._discord("problem", "⚠️ Modem was switched off",
+                          f"`{entity}` was off outside a restart; turned it back on.", discord.YELLOW)
             self._switch(entity, True, retries=3)
             self._switch_off_since = None
+
+    # ---------------------------------------------------------------- outages
+    def _start_outage(self, reason: str, manual: bool = False):
+        """Open an outage record (persisted, so it survives add-on restarts)."""
+        if self.state.get()["outage"]:
+            return
+        now = time.time()
+        start = now if manual else (self._suspect_since or now)
+        self.state.update(outage={
+            "start": start, "confirmed": now, "restarts": [],
+            "manual": manual, "reason": reason,
+        })
+
+    def _finish_outage(self, mbps: float | None, via_restart: bool):
+        o = self.state.get()["outage"]
+        if not o:
+            return
+        now = time.time()
+        self.state.update(outage=None)
+        dur = now - o["start"]
+        restarts = o["restarts"]
+        n = len(restarts)
+        dur_txt = discord.fmt_duration(dur)
+
+        if o["manual"] and n <= 1:
+            how = "Manual restart"
+        elif via_restart:
+            how = "Modem restart" if n == 1 else f"Modem restart (attempt {n})"
+        elif n:
+            how = f"On its own, after {n} restart{'s' if n > 1 else ''} didn't help"
+        else:
+            how = "On its own (no restart)"
+
+        # Event log / HA notification: plain local times.
+        hm = lambda t: time.strftime("%H:%M:%S", time.localtime(t))  # noqa: E731
+        summary = (f"Internet back after {dur_txt} (down {hm(o['start'])} → {hm(now)}). "
+                   f"Recovered by: {how.lower()}."
+                   + (f" Throughput now {_fmt(mbps)} Mbit/s." if mbps is not None else ""))
+        self.history.add_event("restart_ok" if via_restart else "recovered", summary)
+        self._notify("Internet is back", summary)
+
+        # Discord: <t:…> timestamps render in each reader's own timezone.
+        t = lambda ts, f="T": f"<t:{int(ts)}:{f}>"  # noqa: E731
+        fields = [("Recovered by", how)]
+        if n:
+            fields.append(("Modem restarts", t(restarts[0]) if n == 1
+                           else f"{n} (first {t(restarts[0])}, last {t(restarts[-1])})"))
+        if not o["manual"]:
+            fields.append(("Detected after", discord.fmt_duration(o["confirmed"] - o["start"])))
+        if mbps is not None:
+            fields.append(("Throughput now", f"{_fmt(mbps)} Mbit/s"))
+        span_fmt = "f" if dur > 12 * 3600 else "T"
+        self._discord(
+            "recovery",
+            "✅ Back online after manual restart" if o["manual"] and n <= 1 else "✅ Internet is back",
+            f"Down for **{dur_txt}**  ({t(o['start'], span_fmt)} → {t(now, span_fmt)})",
+            discord.GREEN, fields=fields, ping=True,
+        )
+        self.discord.wake()  # internet is up: flush anything queued now
+
+    def _discord(self, kind: str, title: str, description: str, color: int,
+                 fields: list | None = None, ping: bool = False):
+        s = self.settings.get()
+        enabled = {"recovery": s["discord_on_recovery"], "restart": s["discord_on_restart"],
+                   "problem": s["discord_on_problems"]}.get(kind, False)
+        if enabled:
+            self.discord.send(title, description, color, fields=fields, ping=ping)
 
     # ----------------------------------------------------- phase + publish
     def _set_phase(self, phase: str, detail: str = "", until: float | None = None):
@@ -627,7 +724,15 @@ def _host(url: str) -> str:
 
 
 def _fmt(v) -> str:
-    return "—" if v is None else f"{v:g}"
+    if v is None:
+        return "—"
+    if v < 0.01:
+        return "<0.01"
+    if v < 1:
+        return f"{v:.2f}"
+    if v < 10:
+        return f"{v:.1f}"
+    return f"{v:,.0f}"
 
 
 def _iso(ts: float) -> str | None:

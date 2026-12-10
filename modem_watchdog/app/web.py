@@ -10,6 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import discord
 import ha
 from store import schema_for_ui
 
@@ -110,6 +111,18 @@ def make_server(wd, port: int) -> ThreadingHTTPServer:
                 return self._json({"error": err}, 409) if err else self._json({"ok": True})
             if path == "/api/auto":
                 wd.set_auto_restart(bool(body.get("enabled")))
+                return self._json({"ok": True})
+            if path == "/api/discord/test":
+                # Uses the URL typed in the form, so it can be tested before saving.
+                url = (body.get("url") or "").strip() or wd.settings.get()["discord_webhook_url"]
+                if not url:
+                    return self._json({"error": "Enter a webhook URL first"}, 400)
+                if not discord.valid_webhook(url):
+                    return self._json({"error": "That doesn't look like a Discord webhook URL"}, 400)
+                try:
+                    wd.discord.send_test(url, body.get("mention") or "")
+                except discord.DiscordError as e:
+                    return self._json({"error": str(e)}, 502)
                 return self._json({"ok": True})
             if path == "/api/settings":
                 try:
